@@ -17,13 +17,33 @@ WHAT'S NEW IN V4:
 2. Date Range Filtering:
    - Optional CLI flags (--start-date and --end-date) to filter examinations.
 3. Optional Input Physical Organization:
-   - Optional CLI flag (--organize-input) to copy/move raw DICOMs into segregated subfolders.
+   - Optional CLI flag (--organize-input) to copy raw DICOMs into segregated subfolders
+     (originals are left untouched).
 4. Integrated High-Resolution 4-View Clinical Reporting:
    - Automatically generates professional vector PDF reports for all flagged patients (>5% risk).
    - Embeds native high-resolution 4-view mammogram projections (RCC, LCC, RMLO, LMLO).
    - Multi-page layout: Page 1 (Overview + 4 views), Page 2 (CC pair), Page 3 (MLO pair).
    - STRICTLY NO AI model or architecture details mentioned in reports.
    - Generates consolidated multi-patient PDF and Excel summary automatically.
+
+CHANGELOG:
+----------
+v4.1:
+  - Print-ready A4 landscape summary PDF rendered directly with ReportLab (all rows,
+    repeating header); LibreOffice headless conversion kept as fallback using a temp dir.
+  - Excel summary print setup: A4 landscape, fit-to-width, repeating title row.
+  - generate_flagged_patient_reports() accepts consolidated=True/False so batch
+    processors can build individual PDFs per batch and merge only at the end.
+  - log_id_check() accepts an optional log path.
+  - --organize-input is copy-only; raw DICOMs are never moved or deleted by v4.
+
+v4.0:
+  - Bulk flat/nested PACS export ingestion; auto-segregation of studies by
+    StudyInstanceUID (fallback: PatientID + StudyDate).
+  - Date range filtering (--start-date/--end-date), --organize-input, --device,
+    --skip-pdf CLI options.
+  - Flagged-patient 4-view PDF reports, consolidated multi-patient PDF, and
+    consolidated Excel summary; backward-compatible with v3 patient-folder mode.
 
 CREDIT / ACKNOWLEDGMENT
 ------------------------
@@ -38,6 +58,8 @@ import re
 import argparse
 import subprocess
 import shutil
+import tempfile
+from xml.sax.saxutils import escape as _xml_escape
 from datetime import datetime
 from collections import Counter, defaultdict
 import pydicom
@@ -55,6 +77,8 @@ try:
     from reportlab.lib.pagesizes import A4, landscape
     from reportlab.pdfgen import canvas
     from reportlab.lib import colors
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
     from pypdf import PdfWriter
     HAS_REPORTLAB = True
 except ImportError:
@@ -444,8 +468,8 @@ def date_matches(scanned_date, start_date=None, end_date=None):
 # 5. AUDIT LOGGING
 # =====================================================================
 
-def log_id_check(folder_name, internal_pids_seen):
-    with open(AUDIT_LOG_PATH, 'a') as log:
+def log_id_check(folder_name, internal_pids_seen, log_path=None):
+    with open(log_path or AUDIT_LOG_PATH, 'a') as log:
         if not internal_pids_seen:
             log.write(f"{folder_name} | no internal PatientID tag found in any file (fully anonymized) | OK\n")
         elif len(internal_pids_seen) == 1:
@@ -556,6 +580,19 @@ def export_to_excel(study_records, excel_path):
                     max_len = max(max_len, len(str(cell.value)))
             target_ws.column_dimensions[col_letter].width = max(max_len + 3, 13)
 
+    def configure_print(target_ws):
+        """Print-ready A4 landscape; fit to 1 page wide, full length down."""
+        target_ws.page_setup.orientation = target_ws.ORIENTATION_LANDSCAPE
+        target_ws.page_setup.paperSize = target_ws.PAPERSIZE_A4
+        target_ws.sheet_properties.pageSetUpPr.fitToPage = True
+        target_ws.page_setup.fitToWidth = 1
+        target_ws.page_setup.fitToHeight = 0
+        target_ws.print_title_rows = '1:1'
+        target_ws.print_area = f"A1:{get_column_letter(len(headers))}{target_ws.max_row}"
+        target_ws.page_margins.left = target_ws.page_margins.right = 0.25
+        target_ws.page_margins.top = target_ws.page_margins.bottom = 0.4
+        target_ws.page_margins.header = target_ws.page_margins.footer = 0.2
+
     sorted_records = sorted(study_records, key=sort_key)
     date_counts = Counter(r.get("scanned_date", "Unknown Date") for r in sorted_records)
 
@@ -607,6 +644,7 @@ def export_to_excel(study_records, excel_path):
 
     ws.freeze_panes = "A2"
     autofit_cols(ws)
+    configure_print(ws)
 
     # Individual tabs per date if multiple dates exist
     if len(date_counts) > 1:
@@ -650,6 +688,7 @@ def export_to_excel(study_records, excel_path):
 
             ws_d.freeze_panes = "A2"
             autofit_cols(ws_d)
+            configure_print(ws_d)
 
     try:
         wb.save(excel_path)
@@ -662,12 +701,175 @@ def export_to_excel(study_records, excel_path):
         print(f"\n[WARNING] Could not overwrite {excel_path}. Saved to: {fallback_path}")
 
 
+def _render_summary_pdf_reportlab(summary_excel_path, pdf_path):
+    """Render the summary Excel as a print-ready A4 landscape PDF (all rows, repeating header)."""
+    wb = openpyxl.load_workbook(summary_excel_path, data_only=True)
+    ws = wb['Mammography Summary'] if 'Mammography Summary' in wb.sheetnames else wb.active
+    raw_rows = [list(r) for r in ws.iter_rows(values_only=True)]
+    if not raw_rows:
+        return False
+
+    headers = raw_rows[0]
+    # Column B (Patient ID) is intentionally omitted from the printed summary.
+    keep = [i for i in range(len(headers)) if i != 1]
+    kept_headers = [str(headers[i] or '') for i in keep]
+    ncols = len(kept_headers)
+    if ncols == 0:
+        return False
+
+    page_w, page_h = landscape(A4)
+    margin_x, margin_top, margin_bottom = 18, 18, 26
+    usable_w = page_w - 2 * margin_x
+
+    base_widths = {
+        "Scanned Date": 58, "Patient Name": 96, "Age": 26,
+        "Left Malignancy (%)": 48, "Left Breast Density": 62, "Left Finding": 52,
+        "Right Malignancy (%)": 48, "Right Breast Density": 62, "Right Finding": 52,
+        "Single View Duplication": 58, "Flagged (>5%)": 40, "Status / Notes": 110,
+    }
+    base = [base_widths.get(h, 55) for h in kept_headers]
+    scale = usable_w / float(sum(base))
+    col_widths = [w * scale for w in base]
+
+    col_l_prob = kept_headers.index("Left Malignancy (%)") if "Left Malignancy (%)" in kept_headers else 3
+    col_r_prob = kept_headers.index("Right Malignancy (%)") if "Right Malignancy (%)" in kept_headers else 6
+    col_dup = kept_headers.index("Single View Duplication") if "Single View Duplication" in kept_headers else 9
+    col_flag = kept_headers.index("Flagged (>5%)") if "Flagged (>5%)" in kept_headers else 10
+
+    hdr_style = ParagraphStyle('sum_hdr', fontName='Helvetica-Bold', fontSize=7.4,
+                               leading=8.8, textColor=colors.white, alignment=1)
+    cell_l = ParagraphStyle('sum_cell_l', fontName='Helvetica', fontSize=7.2,
+                            leading=8.6, textColor=colors.HexColor('#0F172A'))
+    cell_c = ParagraphStyle('sum_cell_c', parent=cell_l, alignment=1)
+    cell_r = ParagraphStyle('sum_cell_r', parent=cell_l, alignment=2)
+    alert_c = ParagraphStyle('sum_alert_c', parent=cell_l, fontName='Helvetica-Bold',
+                             textColor=colors.HexColor('#9C0006'), alignment=1)
+    warn_c = ParagraphStyle('sum_warn_c', parent=cell_l,
+                            textColor=colors.HexColor('#9C6500'), alignment=1)
+    banner_style = ParagraphStyle('sum_banner', fontName='Helvetica-Bold', fontSize=8.2,
+                                  leading=10, textColor=colors.HexColor('#1F4E79'))
+
+    title_style = ParagraphStyle('sum_title', fontName='Helvetica-Bold', fontSize=14,
+                                 leading=17, textColor=colors.HexColor('#0F2942'))
+    sub_style = ParagraphStyle('sum_sub', fontName='Helvetica', fontSize=8.2,
+                               leading=10.5, textColor=colors.HexColor('#475569'))
+
+    def is_pct_flagged(val):
+        try:
+            return float(str(val).rstrip('%')) >= 5.0
+        except (TypeError, ValueError):
+            return False
+
+    table_rows = [[Paragraph(_xml_escape(h), hdr_style) for h in kept_headers]]
+    cmds = [
+        ('GRID', (0, 0), (-1, -1), 0.4, colors.HexColor('#CBD5E1')),
+        ('BOX', (0, 0), (-1, -1), 0.8, colors.HexColor('#64748B')),
+        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#1F4E79')),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ('LEFTPADDING', (0, 0), (-1, -1), 3),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 3),
+        ('TOPPADDING', (0, 0), (-1, -1), 2.5),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 2.5),
+    ]
+
+    total_studies, flagged_count = 0, 0
+
+    for raw in raw_rows[1:]:
+        if all(v is None for v in raw):
+            continue
+        vals = [raw[i] if i < len(raw) else None for i in keep]
+        r_idx = len(table_rows)
+
+        # Date banner row (merged across the table)
+        if vals and vals[0] not in (None, '') and all(v is None for v in vals[1:]):
+            table_rows.append(
+                [Paragraph(_xml_escape(str(vals[0])), banner_style)] + [''] * (ncols - 1)
+            )
+            cmds += [
+                ('SPAN', (0, r_idx), (-1, r_idx)),
+                ('BACKGROUND', (0, r_idx), (-1, r_idx), colors.HexColor('#D9E1F2')),
+            ]
+            continue
+
+        total_studies += 1
+        row_cells = []
+        for c_idx, val in enumerate(vals):
+            txt = _xml_escape('' if val is None else str(val))
+            flag_bg = None
+            if c_idx == col_l_prob and is_pct_flagged(val):
+                row_cells.append(Paragraph(txt, alert_c))
+                flag_bg = 'FFC7CE'
+            elif c_idx == col_r_prob and is_pct_flagged(val):
+                row_cells.append(Paragraph(txt, alert_c))
+                flag_bg = 'FFC7CE'
+            elif c_idx == col_dup and str(val or 'None') != 'None':
+                row_cells.append(Paragraph(txt, warn_c))
+                flag_bg = 'FFF2CC'
+            elif c_idx == col_flag and str(val or '') == 'YES':
+                row_cells.append(Paragraph(txt, alert_c))
+                flag_bg = 'FFC7CE'
+            else:
+                style = cell_l if c_idx in (1, 5, 8, 11) else (
+                    cell_r if c_idx in (col_l_prob, col_r_prob) else cell_c)
+                row_cells.append(Paragraph(txt, style))
+            if flag_bg:
+                cmds.append(('BACKGROUND', (c_idx, r_idx), (c_idx, r_idx),
+                             colors.HexColor(f'#{flag_bg}')))
+            if c_idx == col_flag and str(val or '') == 'YES':
+                flagged_count += 1
+        table_rows.append(row_cells)
+
+    table = Table(table_rows, colWidths=col_widths, repeatRows=1)
+    table.setStyle(TableStyle(cmds))
+
+    footer_text = 'CONFIDENTIAL MEDICAL SUMMARY  |  Mammography Screening Report'
+
+    def _draw_footer(canv, doc_):
+        canv.saveState()
+        canv.setFont('Helvetica', 7.5)
+        canv.setFillColor(colors.HexColor('#64748B'))
+        canv.drawString(margin_x, 10, footer_text)
+        canv.drawRightString(page_w - margin_x, 10, f"Page {doc_.page}")
+        canv.restoreState()
+
+    story = [
+        Paragraph('MAMMOGRAPHY SCREENING SUMMARY', title_style),
+        Paragraph(
+            f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')}  |  "
+            f"Total studies: {total_studies}  |  Flagged (&gt;5%): {flagged_count}",
+            sub_style
+        ),
+        Spacer(1, 6),
+        table,
+    ]
+
+    doc = SimpleDocTemplate(
+        pdf_path, pagesize=landscape(A4),
+        leftMargin=margin_x, rightMargin=margin_x,
+        topMargin=margin_top, bottomMargin=margin_bottom,
+        title='Mammography Screening Summary'
+    )
+    doc.build(story, onFirstPage=_draw_footer, onLaterPages=_draw_footer)
+    return True
+
+
 def generate_summary_pdf(output_dir):
     summary_excel_path = os.path.join(output_dir, 'mammography_summary.xlsx')
     if not os.path.exists(summary_excel_path):
         return
 
-    print("\n[PDF] Generating mammography_summary.pdf (Landscape, Column B removed)...")
+    target_pdf = os.path.join(output_dir, 'mammography_summary.pdf')
+    print("\n[PDF] Generating mammography_summary.pdf (A4 Landscape, all rows)...")
+
+    if HAS_REPORTLAB:
+        try:
+            if _render_summary_pdf_reportlab(summary_excel_path, target_pdf):
+                print(f"  [OK] Master summary PDF created: {target_pdf}")
+                return
+        except Exception as e:
+            print(f"  [WARN] ReportLab summary PDF failed ({e}); trying LibreOffice...")
+
+    # Fallback: LibreOffice headless conversion (uses OS temp dir, guarded save)
     wb = openpyxl.load_workbook(summary_excel_path)
     for sheetname in wb.sheetnames:
         if sheetname != 'Mammography Summary':
@@ -697,25 +899,25 @@ def generate_summary_pdf(output_dir):
     ws.page_setup.fitToHeight = 0
     ws.sheet_properties.pageSetUpPr.fitToPage = True
 
-    temp_xlsx = os.path.join('/tmp', 'mammography_summary_master_only.xlsx')
-    wb.save(temp_xlsx)
-
+    tmp_dir = tempfile.mkdtemp(prefix='mammography_summary_')
     try:
+        temp_xlsx = os.path.join(tmp_dir, 'mammography_summary_master_only.xlsx')
+        wb.save(temp_xlsx)
         subprocess.run([
             'libreoffice', '--headless', '--convert-to', 'pdf',
-            '--outdir', output_dir, temp_xlsx
+            '--outdir', tmp_dir, temp_xlsx
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-        target_pdf = os.path.join(output_dir, 'mammography_summary.pdf')
-        gen_pdf = os.path.join(output_dir, 'mammography_summary_master_only.xlsx.pdf')
-        alt_gen_pdf = os.path.join(output_dir, 'mammography_summary_master_only.pdf')
+        gen_pdf = os.path.join(tmp_dir, 'mammography_summary_master_only.pdf')
         if os.path.exists(gen_pdf):
             shutil.move(gen_pdf, target_pdf)
-        elif os.path.exists(alt_gen_pdf):
-            shutil.move(alt_gen_pdf, target_pdf)
-        print(f"  [OK] Master summary PDF created: {target_pdf}")
+            print(f"  [OK] Master summary PDF created (LibreOffice): {target_pdf}")
+        else:
+            print("  [Skip] LibreOffice produced no PDF output.")
     except Exception as e:
-        print(f"  [Skip] LibreOffice headless export unavailable: {e}")
+        print(f"  [Skip] LIBREOFFICE export unavailable: {e}")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 # =====================================================================
@@ -1114,7 +1316,7 @@ def render_high_res_patient_pdf(pdf_path, patient_rec, pdir=None):
     c.save()
 
 
-def generate_flagged_patient_reports(output_dir, study_records):
+def generate_flagged_patient_reports(output_dir, study_records, consolidated=True):
     if not HAS_REPORTLAB:
         print("[PDF] reportlab is not available; skipping PDF report generation.")
         return
@@ -1151,7 +1353,7 @@ def generate_flagged_patient_reports(output_dir, study_records):
         generated_pdfs.append(patient_pdf_path)
 
     # 3. Consolidated Multi-Patient PDF
-    if generated_pdfs:
+    if consolidated and generated_pdfs:
         print("  -> Merging flagged reports into consolidated PDF...")
         writer = PdfWriter()
         for pdf in generated_pdfs:
@@ -1395,7 +1597,7 @@ def main():
     parser.add_argument('--end-date', default=None,
                         help="Filter studies on or before this date (YYYY-MM-DD or YYYYMMDD)")
     parser.add_argument('--organize-input', action='store_true',
-                        help="Physically copy/move raw DICOMs into segregated subfolders in input-dir")
+                        help="Copy raw DICOMs into segregated subfolders in input-dir (originals untouched)")
     parser.add_argument('--device', default=None,
                         help="Device to run inference on: 'cuda' or 'cpu'")
     parser.add_argument('--skip-pdf', action='store_true',

@@ -43,6 +43,7 @@ see [Credits & Acknowledgments](#credits--acknowledgments) below.
 
 - **Bulk DICOM ingestion** — drop a flat PACS/workstation export (or mixed/nested folder) into `input/` and the processor auto-segregates files into distinct patient studies by DICOM metadata (`StudyInstanceUID`, `PatientID`, `StudyDate`)
 - **Backward-compatible folder mode** — pre-organized `input/<patient-id>/*.dcm` study folders still work exactly as before
+- **Chunked keep-flagged-only mode (v5)** — for flat/non-folder-specific input folders: processes DICOMs in batches (~100 images, studies never split), then deletes non-flagged patient outputs and the raw DICOMs of completed studies so only flagged patients remain. `--keep-dicom` preserves raw inputs.
 - **View/laterality detection** — CC/MLO and left/right are read from DICOM
   metadata (`ViewPosition`, `ImageLaterality`, `SeriesDescription`), with safe
   `UNK` handling: unknown views are still saved as PNG previews but excluded
@@ -55,7 +56,8 @@ see [Credits & Acknowledgments](#credits--acknowledgments) below.
 - **Consolidated Excel report** — automatically generates `output/mammography_summary.xlsx` aggregating all studies, with bilateral malignancy probabilities, separate breast density columns, patient age/name, and scanned dates clubbed together (plus individual tabs per scan date)
 - **Per-patient text reports** + **per-view PNG previews**
 - **Professional PDF reports** — flagged patients (>5% malignancy risk) get high-resolution 4-view clinical PDF reports, plus a consolidated flagged-patients PDF
-- **CLI controls** — `--input-dir`, `--output-dir`, `--start-date`, `--end-date`, `--organize-input`, `--device`, `--skip-pdf`
+- **Print-ready summary PDF** — A4 landscape master summary rendered directly with ReportLab (LibreOffice headless fallback)
+- **CLI controls** — v4: `--input-dir`, `--output-dir`, `--start-date`, `--end-date`, `--organize-input`, `--device`, `--skip-pdf`; v5 adds `--batch-size` and `--keep-dicom`
 - **Failure tracking** — files that fail to decode are listed in the report
   instead of being silently dropped
 - **Privacy-first** — folder names are the authoritative study identifier;
@@ -223,10 +225,10 @@ python batch-dicom-processor-v4.py --input-dir ./input --output-dir ./output
 
 ### 1. Prepare input
 
-**Option A — Bulk flat folder (v4, recommended for PACS exports):** place all DICOM
+**Option A — Bulk flat folder (v4/v5, recommended for PACS exports):** place all DICOM
 files directly in `input/` (or point `--input-dir` at any export folder). The
 processor inspects DICOM headers and automatically groups files into distinct
-patient studies.
+patient studies — no per-patient subfolders required.
 
 ```
 input/
@@ -268,7 +270,19 @@ python batch-dicom-processor-v4.py --organize-input
 
 # Force CPU / skip PDF report generation
 python batch-dicom-processor-v4.py --device cpu --skip-pdf
+
+# v5: chunked keep-flagged-only processor for flat input folders (DELETES raw DICOMs)
+python batch-dicom-processor-v5.py --input-dir ./input --output-dir ./output --batch-size 100
+
+# v5: keep raw input DICOMs (skip source deletion)
+python batch-dicom-processor-v5.py --input-dir ./input --output-dir ./output --keep-dicom
 ```
+
+> **v5 deletion warning:** v5 is destructive by design. After each batch it
+> deletes output folders for non-flagged patients (<5% risk) and deletes the raw
+> input DICOMs of studies that completed with a result. Studies that errored or
+> produced no usable view are retained. Back up raw DICOMs or pass `--keep-dicom`
+> if you need the originals. Use v4 for non-destructive bulk processing.
 
 **v4 CLI options:**
 
@@ -281,6 +295,24 @@ python batch-dicom-processor-v4.py --device cpu --skip-pdf
 | `--organize-input` | Copy raw DICOMs into segregated subfolders inside input dir |
 | `--device` | Inference device: `cuda` or `cpu` (default: auto-detect) |
 | `--skip-pdf` | Skip flagged-patient PDF report generation |
+
+**v5 CLI options:**
+
+| Flag | Description |
+|------|-------------|
+| `--input-dir` | Flat/unorganized DICOM input directory (default: `./input`) |
+| `--output-dir` | Output directory (default: `./output`) |
+| `--batch-size` | Number of DICOM images per processing batch (default: `100`) |
+| `--start-date` | Include studies on/after this date (`YYYY-MM-DD` or `YYYYMMDD`) |
+| `--end-date` | Include studies on/before this date (`YYYY-MM-DD` or `YYYYMMDD`) |
+| `--device` | Inference device: `cuda` or `cpu` (default: auto-detect) |
+| `--keep-dicom` | Do **not** delete raw input DICOMs after processing (default: delete) |
+| `--skip-pdf` | Skip flagged-patient PDF report generation |
+
+v5 writes per-batch reports (`mammography_summary_batchN.xlsx` + individual
+flagged-patient PDFs) after each batch and final consolidated outputs
+(`mammography_summary.xlsx`, `mammography_summary.pdf`, and consolidated flagged
+PDFs) at the end of the run.
 
 > **v3 compatibility:** `batch-dicom-processor-v3.py` is still included for
 > pre-organized per-patient folder workflows.
@@ -439,6 +471,27 @@ python batch-dicom-processor-v4.py --device cpu
    cancer probability and density class.
 8. **Report** — per-patient text/PNG outputs, consolidated Excel summary, and
    flagged-patient PDF reports are written to `output/`.
+9. **Cleanup (v5 only)** — after each chunked batch, non-flagged patient folders
+   and the raw DICOMs of completed studies are deleted; flagged folders and
+   errored/skipped studies are retained.
+
+---
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md) for the full version history.
+
+- **v5.0** — chunked keep-flagged-only processor for flat/unorganized input folders;
+  per-batch and final reports; deletion of non-flagged outputs and processed raw
+  DICOMs (`--keep-dicom` to opt out).
+- **v4.1** — ReportLab print-ready A4 summary PDF + LibreOffice fallback, Excel
+  print setup, consolidated-report toggle, optional audit-log path.
+- **v4.0** — bulk flat/nested DICOM ingestion with metadata auto-segregation
+  (non-folder-specific processing), date filters, `--organize-input`, high-res
+  flagged-patient PDF reports, and v3 folder-mode compatibility.
+- **v3.1** — consolidated Excel summary with demographics and date grouping.
+- **v3.0** — initial per-patient folder processor with `mammoscreen` inference,
+  PNG previews, and text reports.
 
 ---
 
